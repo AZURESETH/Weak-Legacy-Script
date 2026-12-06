@@ -1,0 +1,1861 @@
+--[[
+    Weak Legacy 2 — bench hub v2 (mobile build)
+    place 18337464872
+
+    verified on the wire:
+      NPCs live in Workspace.CharactersAndNPCs (players included) — Model + Humanoid + HumanoidRootPart
+      combat: ReplicatedStorage.Remotes.Attack:FireServer("M1", weaponName, jumpBool)
+      skills:  Remotes.Attack:FireServer("Skill", name, "Hold"/"Release", key, aimCFrame, hrpCFrame)
+      codes:   Remotes.CodeSystem:FireServer("RedeemCode", code)
+      spins:   SharedFramework.Network.newEvent("Character_RE"):FireServer("Spin_Race" | "Spin_Fate_Race")
+      quests:  LocalPlayer.Quest.QuestName / Kills / Max, attribute RepeatQuest
+      stats:   LocalPlayer.Data — Levels, Exp, ExpNeed, Beli, Gems, ClanSpins, FateSpins, VanityShards
+      raid:    ProximityPrompt on TalkNPC["Mugen Train Station"].Conductor (100K yen)
+      defeated = server anchors HumanoidRootPart and takes network ownership:
+                 CFrame, WalkSpeed and MoveTo all go dead. respawn, do not swing.
+
+    mobile (Delta):
+      window is 360x540 portrait; landscape -> 560x330
+      no physical keyboard, so ToggleKey/BindKey are dead — the floating "WL2"
+      button is the open/close
+      attack 0.15s, replication 0.45s, esp 0.5s — tuned on a phone, not a PC
+]]
+
+if getgenv().WL2Hub then
+    pcall(function() getgenv().WL2Hub:Destroy() end)
+    getgenv().WL2Hub = nil
+end
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local VirtualUser = game:GetService("VirtualUser")
+
+local lp = Players.LocalPlayer
+local Remotes = RS:WaitForChild("Remotes")
+
+local WindUI = loadstring(game:HttpGet(
+    "https://raw.githubusercontent.com/darkfantasyisreal/Macos-Windui/refs/heads/main/main.luau"
+))()
+
+-- ── state ────────────────────────────────────────────────────────────────────
+
+local S = {
+    autoFarm = false,
+    targetMode = "Quest Target",
+    targetName = "",
+    priority = "Closest",
+    farmPlayers = false,
+    reach = 10,
+    -- mobile (Delta): the touch pipeline is slower than a PC executor, so the
+    -- swing used to outrun its own teleport. 0.15 / 0.45 measured, not guessed.
+    attackDelay = 0.15,
+    burst = 2,
+    tpDelay = 0.45,
+
+    offsetMode = "Behind",
+    offsetDist = 3,
+
+    weaponPick = "",
+    skillPick = "",
+    autoSkill = false,
+    skillDelay = 1.5,
+
+    bossName = "",
+    autoBoss = false,
+    bossDelay = 0.12,
+
+    autoKaitun = false,
+    autoQuest = false,
+    questNpc = "",
+    autoMugen = false,
+    autoChest = false,
+    chestDelay = 0.6,
+    autoRespawn = false,
+    antiAfk = false,
+
+    autoSpin = false,
+    spinMode = "Clan Spin",
+    spinDelay = 2.0,
+
+    walkSpeed = 16,
+    jumpPower = 50,
+    fly = false,
+    flySpeed = 55,
+    noclip = false,
+    infJump = false,
+
+    espNPC = false,
+    espPlayers = false,
+    espColor = Color3.fromHex("#0A84FF"),
+    fullbright = false,
+    noFog = false,
+
+    kills = 0,
+    spinsDone = 0,
+}
+
+local defaultLighting = {
+    Brightness = Lighting.Brightness,
+    ClockTime = Lighting.ClockTime,
+    FogEnd = Lighting.FogEnd,
+    Ambient = Lighting.Ambient,
+    OutdoorAmbient = Lighting.OutdoorAmbient,
+}
+
+local weaponName = "Katana"
+local lastEquipTry = 0
+local lastTarget = nil
+local logBox
+local blacklist = {}
+
+local function isBlacklisted(model)
+    local t = blacklist[model]
+    if not t then return false end
+    if os.clock() > t then blacklist[model] = nil return false end
+    return true
+end
+
+-- WindUI fires callbacks with nil on creation; tostring(nil) would become "nil"
+-- and end up as a weapon name or a dropdown value. Everything goes through here.
+local function pickStr(v, default)
+    if v == nil then return default or "" end
+    local s = type(v) == "table" and (v[1] or "") or tostring(v)
+    if s == nil or s == "" or s == "nil" then return default or "" end
+    return s
+end
+
+-- ── helpers ──────────────────────────────────────────────────────────────────
+
+local function getChar() return lp.Character end
+local function getHRP()
+    local ch = lp.Character
+    return ch and ch:FindFirstChild("HumanoidRootPart")
+end
+local function getHum()
+    local ch = lp.Character
+    return ch and ch:FindFirstChildOfClass("Humanoid")
+end
+local function npcContainer() return workspace:FindFirstChild("CharactersAndNPCs") end
+local function isPlayerModel(m) return Players:GetPlayerFromCharacter(m) ~= nil end
+
+local function isAliveNPC(m)
+    if not m:IsA("Model") then return false end
+    local hum = m:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    return m:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+local function validTarget(m)
+    if not m or not m.Parent then return false end
+    local hum = m:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    return m:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+local function getTargets()
+    local list = {}
+    local cn = npcContainer()
+    if not cn then return list end
+    for _, m in ipairs(cn:GetChildren()) do
+        if isAliveNPC(m) then
+            local plr = isPlayerModel(m)
+            if (S.farmPlayers or not plr) and m ~= getChar() then
+                table.insert(list, m)
+            end
+        end
+    end
+    return list
+end
+
+local function questData()
+    local q = lp:FindFirstChild("Quest")
+    if not q then return nil end
+    local name = q:FindFirstChild("QuestName")
+    local k = q:FindFirstChild("Kills")
+    local mx = q:FindFirstChild("Max")
+    return {
+        name = name and name.Value or "None",
+        kills = k and k.Value or 0,
+        max = mx and mx.Value or 0,
+    }
+end
+
+local function questTaskLabel()
+    local gui = lp:FindFirstChild("PlayerGui")
+    local q = gui and gui:FindFirstChild("Quest")
+    if not q then return nil end
+    for _, d in ipairs(q:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Name == "QuestTask" then
+            local txt = d.Text
+            -- "Demon 25/25" -> "Demon"
+            local head = txt:match("^(.-)%s*%d+%s*/%s*%d+")
+            if head and head ~= "" then
+                return head:gsub("%s+$", "")
+            end
+        end
+    end
+    return nil
+end
+
+local function questTargetName()
+    local task = questTaskLabel()
+    if task then return task end
+    local q = questData()
+    if not q or q.name == "None" or q.name == "" then return nil end
+    return (q.name:gsub("%s*Quest%s*$", ""))
+end
+
+local function distTo(model, hrp)
+    local r = model:FindFirstChild("HumanoidRootPart")
+    if not r then return math.huge end
+    return (r.Position - hrp.Position).Magnitude
+end
+
+local function pickTarget()
+    local hrp = getHRP()
+    if not hrp then return nil end
+    local list = getTargets()
+    if #list == 0 then return nil end
+
+    local wanted = nil
+    if S.targetMode == "Quest Target" then
+        wanted = questTargetName()
+    elseif S.targetMode == "Custom" then
+        wanted = S.targetName ~= "" and S.targetName or nil
+    end
+
+    local filtered = {}
+    for _, m in ipairs(list) do
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        local bigEnough = not (S.autoBoss and S.bossAny) or (hum and hum.MaxHealth >= 5000)
+        if bigEnough
+            and not isBlacklisted(m)
+            and (not wanted or string.find(string.lower(m.Name), string.lower(wanted), 1, true)) then
+            table.insert(filtered, m)
+        end
+    end
+    if #filtered == 0 then
+        for _, m in ipairs(list) do
+            if not isBlacklisted(m) then table.insert(filtered, m) end
+        end
+    end
+    if #filtered == 0 then return nil end
+
+    local best, bestKey = nil, math.huge
+    for _, m in ipairs(filtered) do
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        local key
+        if S.priority == "Lowest HP" then key = hum and hum.Health or math.huge
+        elseif S.priority == "Highest HP" then key = hum and -hum.Health or math.huge
+        else key = distTo(m, hrp) end
+        if key < bestKey then best, bestKey = m, key end
+    end
+    return best
+end
+
+local function offsetCFrame()
+    local d = S.offsetDist
+    if S.offsetMode == "Above" then return CFrame.new(0, d, 0) end
+    if S.offsetMode == "Under" then return CFrame.new(0, -d, 0) end
+    if S.offsetMode == "Behind" then return CFrame.new(0, 0, d) end
+    if S.offsetMode == "Left" then return CFrame.new(-d, 0, 0) end
+    if S.offsetMode == "Right" then return CFrame.new(d, 0, 0) end
+    return CFrame.new(0, 0, -d) -- Front
+end
+
+local function teleportTo(pos)
+    for _ = 1, 3 do
+        local hrp = getHRP()
+        if not hrp then return false end
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(pos)
+        end)
+        RunService.Heartbeat:Wait()
+        RunService.Heartbeat:Wait()
+        local now = getHRP()
+        if now and (now.Position - pos).Magnitude < 35 then return true end
+        task.wait(0.1)
+    end
+    return false
+end
+
+local function tpNear(target)
+    local trp = target:FindFirstChild("HumanoidRootPart")
+    if not trp then return false end
+    for _ = 1, 4 do
+        local root = getHRP()
+        if not root then return false end
+        local dest = trp.CFrame * offsetCFrame()
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = dest
+        RunService.Heartbeat:Wait()
+        RunService.Heartbeat:Wait()
+        task.wait(0.08)
+        local now = getHRP()
+        if now and (trp.Position - now.Position).Magnitude <= S.reach then return true end
+    end
+    blacklist[target] = os.clock() + 8
+    return false
+end
+
+local function firePrompt(p)
+    if not p then return false end
+    return pcall(fireproximityprompt, p)
+end
+
+local function findPromptNamed(sub)
+    local tn = workspace:FindFirstChild("TalkNPC")
+    if not tn then return nil end
+    for _, area in ipairs(tn:GetChildren()) do
+        for _, npc in ipairs(area:GetChildren()) do
+            for _, p in ipairs(npc:GetChildren()) do
+                if p:IsA("ProximityPrompt") and string.find(string.lower(p.ActionText), string.lower(sub), 1, true) then
+                    return p, npc
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function toolNames()
+    local seen, out = {}, {}
+    for _, src in ipairs({ getChar(), lp:FindFirstChild("Backpack") }) do
+        if src then
+            for _, v in ipairs(src:GetChildren()) do
+                if v:IsA("Tool") and not seen[v.Name] then
+                    seen[v.Name] = true
+                    table.insert(out, v.Name)
+                end
+            end
+        end
+    end
+    -- the game keeps owned gear in Player.Inventory as NumberValues, not Tools
+    local inv = lp:FindFirstChild("Inventory")
+    if inv then
+        for _, v in ipairs(inv:GetChildren()) do
+            if (v:IsA("NumberValue") or v:IsA("IntValue")) and v.Value > 0 and not seen[v.Name] then
+                seen[v.Name] = true
+                table.insert(out, v.Name)
+            end
+        end
+    end
+    local ih = RS:FindFirstChild("ItemsHandle")
+    if ih then
+        for _, v in ipairs(ih:GetChildren()) do
+            if not seen[v.Name] then
+                seen[v.Name] = true
+                table.insert(out, v.Name)
+            end
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+local function equipWeapon(name)
+    if name == "" or name == nil or name == "None" then return false end
+    local IA = Remotes:FindFirstChild("InventoryAction")
+    local ok = false
+    if IA then
+        local okCall, res = pcall(function() return IA:InvokeServer("Equip", name) end)
+        ok = okCall and res ~= false
+    end
+    -- Tools still equip the vanilla way when the game hands one out
+    local ch, hum = getChar(), getHum()
+    if ch and hum then
+        local tool = ch:FindFirstChild(name) or (lp:FindFirstChild("Backpack") and lp.Backpack:FindFirstChild(name))
+        if tool and tool:IsA("Tool") and tool.Parent ~= ch then
+            pcall(function() hum:EquipTool(tool) end)
+        end
+    end
+    weaponName = name
+    task.wait(0.2)
+    return ok
+end
+
+local function ensureWeapon()
+    local ch = getChar()
+    if not ch then return weaponName end
+    local eq = ch:FindFirstChild("EquipedItem")
+    local cur = eq and eq.Value or "None"
+    if S.weaponPick ~= "" then
+        weaponName = S.weaponPick
+    elseif cur and cur ~= "None" then
+        weaponName = cur
+    end
+    -- the server trusts the name we swing with, so a junk name is a guaranteed whiff
+    local inv = lp:FindFirstChild("Inventory")
+    local ih = RS:FindFirstChild("ItemsHandle")
+    local function owned(n)
+        if type(n) ~= "string" or n == "" then return false end
+        local v = inv and inv:FindFirstChild(n)
+        if v and (v:IsA("NumberValue") or v:IsA("IntValue")) and v.Value > 0 then return true end
+        return ih ~= nil and ih:FindFirstChild(n) ~= nil
+    end
+    if not owned(weaponName) then weaponName = "Katana" end
+    if cur == "None" then
+        local now = os.clock()
+        if now - lastEquipTry > 4 then
+            lastEquipTry = now
+            local IA = Remotes:FindFirstChild("InventoryAction")
+            if IA then pcall(function() IA:InvokeServer("Equip", weaponName) end) end
+        end
+    end
+    return weaponName
+end
+
+local function aimCFrame()
+    local hrp = getHRP()
+    local cam = workspace.CurrentCamera
+    if hrp and cam then
+        local ray = cam:ViewportPointToRay(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5, 0)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { cam, getChar(), workspace:FindFirstChild("Debris") }
+        local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+        if hit then return CFrame.new(hit.Position) end
+        return CFrame.new(hrp.Position + ray.Direction * 100)
+    end
+    return CFrame.new()
+end
+
+local function useSkill(name)
+    if name == "" then return false end
+    local hrp = getHRP()
+    if not hrp then return false end
+    pcall(function()
+        Remotes.Attack:FireServer("Skill", name, "Hold", "FirstPerk")
+        task.wait(0.05)
+        Remotes.Attack:FireServer("Skill", name, "Release", "FirstPerk", aimCFrame(), hrp.CFrame)
+    end)
+    return true
+end
+
+local function skillList()
+    local out = {}
+    local ab = lp:FindFirstChild("AbilityStorage")
+    if ab then
+        for _, k in ipairs({ "S1", "S2", "S3", "S4" }) do
+            local v = ab:FindFirstChild(k)
+            if v and type(v.Value) == "string" and v.Value ~= "" then
+                table.insert(out, v.Value)
+            end
+        end
+    end
+    return out
+end
+
+-- ── spin ─────────────────────────────────────────────────────────────────────
+
+local spinEvent
+local function getSpinEvent()
+    if spinEvent then return spinEvent end
+    local ok, sf = pcall(function()
+        return require(RS:WaitForChild("SharedFramework"))
+    end)
+    if not ok or type(sf) ~= "table" or not sf.Network then return nil end
+    local ok2, ev = pcall(function() return sf.Network.newEvent("Character_RE") end)
+    if ok2 and ev then spinEvent = ev end
+    return spinEvent
+end
+
+local function doSpin(mode)
+    local ev = getSpinEvent()
+    if not ev then return false, "Character_RE missing" end
+    local ok, err = pcall(function()
+        if mode == "Clan Spin" then
+            ev:FireServer("Spin_Race")
+        elseif mode == "Fate Spin" then
+            ev:FireServer("Spin_Fate_Race")
+        else
+            pcall(function() Remotes.VanityRoll:InvokeServer() end)
+        end
+    end)
+    if ok then S.spinsDone = S.spinsDone + 1 end
+    return ok, err
+end
+
+-- ── esp ──────────────────────────────────────────────────────────────────────
+
+local espActive = {}
+
+local function clearESP(m)
+    local hl = m:FindFirstChild("WL2ESP")
+    if hl then hl:Destroy() end
+end
+
+local function tagESP(m, color)
+    local hl = m:FindFirstChild("WL2ESP")
+    if not hl then
+        hl = Instance.new("Highlight")
+        hl.Name = "WL2ESP"
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.OutlineColor = Color3.new(1, 1, 1)
+        hl.FillTransparency = 0.55
+        hl.OutlineTransparency = 0.1
+        hl.Parent = m
+    end
+    hl.Adornee = m
+    hl.FillColor = color
+end
+
+local function updateESP()
+    local seen = {}
+    local cn = npcContainer()
+    if not cn then return end
+    for _, m in ipairs(cn:GetChildren()) do
+        if isAliveNPC(m) then
+            local plr = isPlayerModel(m)
+            if (plr and S.espPlayers) or (not plr and S.espNPC) then
+                tagESP(m, S.espColor)
+                seen[m] = true
+            end
+        end
+    end
+    for m in pairs(espActive) do
+        if not seen[m] or not m.Parent then clearESP(m) end
+    end
+    espActive = seen
+end
+
+local function purgeESP()
+    for m in pairs(espActive) do clearESP(m) end
+    espActive = {}
+end
+
+-- ── farm core ────────────────────────────────────────────────────────────────
+
+local farmRunning = false
+local dmgWatch = { model = nil, hp = 0, ticks = 0 }
+
+local function watchDamage(target)
+    local hum = target:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    if dmgWatch.model ~= target then
+        dmgWatch.model = target
+        dmgWatch.hp = hum.Health
+        dmgWatch.ticks = 0
+        return
+    end
+    if hum.Health < dmgWatch.hp then
+        dmgWatch.hp = hum.Health
+        dmgWatch.ticks = 0
+        return
+    end
+    dmgWatch.ticks = dmgWatch.ticks + 1
+    -- an NPC that eats ten swings without losing a point is a dummy the server
+    -- refuses to damage; drop it and find one that bleeds
+    if dmgWatch.ticks >= 10 then
+        blacklist[target] = os.clock() + 25
+        dmgWatch.model = nil
+        dmgWatch.ticks = 0
+        if lastTarget == target then lastTarget = nil end
+    end
+end
+
+local function respawnIfStuck()
+    local hrp = getHRP()
+    if hrp and hrp.Anchored then
+        local hum = getHum()
+        if hum and hum.Health > 0 then pcall(function() hrp.Anchored = false end) end
+        pcall(function() Remotes.Reset:FireServer() end)
+        return true
+    end
+    return false
+end
+
+local function farmTick(customName)
+    local hrp = getHRP()
+    if not hrp then return false end
+    if respawnIfStuck() then return false end
+
+    if lastTarget then
+        local lh = lastTarget:FindFirstChildOfClass("Humanoid")
+        if lh and lh.Health <= 0 then
+            S.kills = S.kills + 1
+            blacklist[lastTarget] = os.clock() + 3
+            lastTarget = nil
+            dmgWatch.model = nil
+        elseif not lh or not lastTarget.Parent then
+            S.kills = S.kills + 1
+            lastTarget = nil
+            dmgWatch.model = nil
+        end
+    end
+
+    local target = lastTarget
+    if not validTarget(target) or isBlacklisted(target) then
+        if customName then
+            local wanted = string.lower(customName)
+            target = nil
+            for _, m in ipairs(getTargets()) do
+                if not isBlacklisted(m) and string.find(string.lower(m.Name), wanted, 1, true) then
+                    target = m
+                    break
+                end
+            end
+        else
+            target = pickTarget()
+        end
+        lastTarget = target
+    end
+    if not target then return false end
+    local trp = target:FindFirstChild("HumanoidRootPart")
+    if not trp then return false end
+
+    if (trp.Position - hrp.Position).Magnitude > S.reach then
+        if not tpNear(target) then return false end
+        task.wait(S.tpDelay)
+    end
+
+    local root = getHRP()
+    if not root then return false end
+    pcall(function()
+        root.CFrame = CFrame.lookAt(root.Position,
+            Vector3.new(trp.Position.X, root.Position.Y, trp.Position.Z))
+    end)
+
+    local weapon = ensureWeapon()
+    S.lastWeapon = weapon
+    S.lastTargetName = target.Name
+    S.fireCount = (S.fireCount or 0) + 1
+    local swings = math.max(1, math.floor(S.burst or 2))
+    for i = 1, swings do
+        pcall(function() Remotes.Attack:FireServer("M1", weapon, false) end)
+        if i < swings then task.wait(0.055) end
+    end
+
+    if S.autoSkill and S.skillPick ~= "" then
+        useSkill(S.skillPick)
+    end
+    watchDamage(target)
+    return true
+end
+
+local function startFarm(getter)
+    if farmRunning then return end
+    farmRunning = true
+    task.spawn(function()
+        while farmRunning and (S.autoFarm or S.autoBoss or S.autoKaitun) do
+            if not getHRP() then
+                task.wait(0.5)
+            else
+                local ok, err = pcall(function() return farmTick(getter and getter()) end)
+                if not ok then
+                    S.lastError = tostring(err)
+                    if logBox then logBox:Warn("farm: " .. tostring(err)) end
+                end
+                task.wait(S.attackDelay)
+            end
+        end
+        farmRunning = false
+    end)
+end
+
+local function stopFarm()
+    farmRunning = false
+    lastTarget = nil
+end
+
+-- ── auto quest ───────────────────────────────────────────────────────────────
+
+local function questDone()
+    local q = questData()
+    if not q then return true end
+    if q.name == "None" or q.name == "" then return true end
+    return q.max > 0 and q.kills >= q.max
+end
+
+local function talkToQuestNpc()
+    local tn = workspace:FindFirstChild("TalkNPC")
+    if not tn then return false end
+    local npc
+    if S.questNpc ~= "" then
+        local area, name = S.questNpc:match("^(.-) / (.+)$")
+        local a = area and tn:FindFirstChild(area)
+        npc = a and a:FindFirstChild(name)
+    end
+    if not npc then
+        for _, area in ipairs(tn:GetChildren()) do
+            for _, c in ipairs(area:GetChildren()) do
+                if c:IsA("Model") and c:FindFirstChildWhichIsA("ProximityPrompt")
+                    and not string.find(string.lower(c.Name), "spawn point") then
+                    npc = c
+                    break
+                end
+            end
+            if npc then break end
+        end
+    end
+    if not npc then return false end
+    local part = npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChildWhichIsA("BasePart")
+    if part then
+        teleportTo(part.Position + Vector3.new(0, 4, 4))
+        task.wait(0.6)
+    end
+    return firePrompt(npc:FindFirstChildWhichIsA("ProximityPrompt"))
+end
+
+-- ── mugen / chest ────────────────────────────────────────────────────────────
+
+local function goToMugen()
+    local p, npc = findPromptNamed("Mugen Train Ticket")
+    if not p then return false end
+    local part = npc and (npc:FindFirstChild("HumanoidRootPart") or npc:FindFirstChildWhichIsA("BasePart"))
+    if part then
+        teleportTo(part.Position + Vector3.new(0, 4, 4))
+        task.wait(0.7)
+    end
+    firePrompt(p)
+    return true
+end
+
+local function findChests()
+    local out = {}
+    for _, v in ipairs(workspace:GetChildren()) do
+        if v.Name:lower():find("chest") then
+            table.insert(out, v)
+        elseif v:IsA("Model") or v:IsA("Folder") then
+            for _, c in ipairs(v:GetChildren()) do
+                if c.Name:lower():find("chest") then table.insert(out, c) end
+            end
+        end
+    end
+    return out
+end
+
+local function grabChests()
+    local chests = findChests()
+    for _, c in ipairs(chests) do
+        if not S.autoChest then return end
+        local root = c:FindFirstChild("HumanoidRootPart") or c:FindFirstChildWhichIsA("BasePart")
+        if root then
+            teleportTo(root.Position + Vector3.new(0, 4, 3))
+            task.wait(S.chestDelay)
+            for _, p in ipairs(c:GetDescendants()) do
+                if p:IsA("ProximityPrompt") then firePrompt(p) end
+                if p:IsA("ClickDetector") then pcall(fireclickdetector, p) end
+            end
+        end
+    end
+end
+
+-- ── player features ──────────────────────────────────────────────────────────
+
+local flyBV, flyBG, flyConn
+
+local function stopFly()
+    if flyBV then flyBV:Destroy() flyBV = nil end
+    if flyBG then flyBG:Destroy() flyBG = nil end
+    local hum = getHum()
+    if hum then pcall(function() hum.PlatformStand = false end) end
+end
+
+local function startFly()
+    stopFly()
+    local hrp, hum = getHRP(), getHum()
+    if not hrp or not hum then return end
+    hum.PlatformStand = true
+    flyBV = Instance.new("BodyVelocity")
+    flyBV.Name = "WL2Fly"
+    flyBV.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+    flyBV.Velocity = Vector3.zero
+    flyBV.Parent = hrp
+    flyBG = Instance.new("BodyGyro")
+    flyBG.Name = "WL2Gyro"
+    flyBG.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+    flyBG.P = 2000
+    flyBG.Parent = hrp
+    flyConn = RunService.Heartbeat:Connect(function()
+        if not S.fly or not flyBV then return end
+        local root = getHRP()
+        if not root then return end
+        local cam = workspace.CurrentCamera
+        local dir = Vector3.zero
+        if UIS:IsKeyDown(Enum.KeyCode.W) then dir += cam.CFrame.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.S) then dir -= cam.CFrame.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.A) then dir -= cam.CFrame.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.D) then dir += cam.CFrame.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.Space) then dir += Vector3.new(0, 1, 0) end
+        if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir -= Vector3.new(0, 1, 0) end
+        if dir.Magnitude > 0 then dir = dir.Unit * S.flySpeed end
+        flyBV.Velocity = dir
+        flyBG.CFrame = cam.CFrame
+    end)
+end
+
+local function applyLighting()
+    if S.fullbright then
+        Lighting.Brightness = 3
+        Lighting.ClockTime = 14
+        Lighting.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
+        Lighting.Ambient = Color3.fromRGB(140, 140, 140)
+    else
+        Lighting.Brightness = defaultLighting.Brightness
+        Lighting.ClockTime = defaultLighting.ClockTime
+        Lighting.Ambient = defaultLighting.Ambient
+        Lighting.OutdoorAmbient = defaultLighting.OutdoorAmbient
+    end
+    Lighting.FogEnd = S.noFog and 1e6 or defaultLighting.FogEnd
+end
+
+-- ── ui ───────────────────────────────────────────────────────────────────────
+
+local Window = WindUI:CreateWindow({
+    Title = "Weak Legacy 2",
+    Author = "HAPPY BIRTHDAY DUSTINE",
+    Icon = "cake",
+    Folder = "WL2Hub",
+    Theme = "MacOS",
+    Style = "MacOS",
+    Size = UDim2.fromOffset(360, 540),
+    Transparent = true,
+    LayoutMode = "Classic",
+    ToggleKey = Enum.KeyCode.RightShift,
+    Intro = {
+        Enabled = true,
+        Title = "HAPPY BIRTHDAY DUSTINE",
+        Subtitle = "bench built it for you",
+        Icon = "cake",
+    },
+    Welcome = {
+        Enabled = true,
+        TabTitle = "Welcome",
+        Greeting = "make a wish",
+        Title = "HAPPY BIRTHDAY DUSTINE",
+        Subtitle = "Weak Legacy 2 hub",
+        Description = "Farm, boss farm, quests, spins, shop, teleports. Built for you.",
+        ButtonText = "Start Farming",
+        HideTopbar = true,
+        ShowInNavBar = true,
+    },
+    OpenButton = { Title = "WL2", Enabled = true, SearchButton = true },
+})
+
+Window:Tag({ Title = "HAPPY BIRTHDAY DUSTINE", Color = Color3.fromHex("#FF2D55") })
+WindUI:SetNotificationStyle("MacOS")
+WindUI:Notify({
+    Title = "HAPPY BIRTHDAY DUSTINE",
+    Subtitle = "bench hub",
+    Content = "have the whole game, it's yours",
+    Icon = "cake",
+    Duration = 8,
+})
+
+getgenv().WL2Hub = Window
+getgenv().WL2HubState = S
+
+-- FARM ────────────────────────────────────────────────────────────────────────
+
+local farmGroup = Window:Section({ Title = "Combat", Opened = true })
+local farmTab = farmGroup:Tab({ Title = "Farm", Icon = "swords" })
+local farmSec = farmTab:Section({ Title = "Auto Farm", Desc = "Teleport, face, swing", Opened = true })
+
+local farmToggle
+farmToggle = farmSec:Toggle({
+    Title = "Auto Farm",
+    Desc = "Attack the selected target class continuously",
+    Value = false,
+    Flag = "AutoFarm",
+    Callback = function(state)
+        S.autoFarm = state
+        if state then
+            startFarm()
+            if logBox then logBox:Success("auto farm on") end
+        else
+            if not S.autoBoss and not S.autoKaitun then stopFarm() end
+            if logBox then logBox:Info("auto farm off") end
+        end
+    end,
+})
+farmToggle:BindKey({ Value = "F", Mode = "Toggle" })
+
+farmSec:Dropdown({
+    Title = "Target Mode",
+    Values = { "Quest Target", "All NPCs", "Custom" },
+    Value = { "Quest Target" },
+    Callback = function(v)
+        S.targetMode = pickStr(v, "Quest Target")
+    end,
+})
+
+local targetDrop = farmSec:Dropdown({
+    Title = "Custom Target",
+    Desc = "live NPC list with health",
+    Values = {},
+    Value = {},
+    SearchBarEnabled = true,
+    Callback = function(v)
+        local sel = pickStr(v)
+        if sel == "" then return end
+        local name = sel:match("^(.-) · ") or sel
+        S.targetName = name
+        S.targetMode = "Custom"
+    end,
+})
+
+local function refreshTargets()
+    local seen, out = {}, {}
+    for _, m in ipairs(getTargets()) do
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        local hp = math.floor(hum and hum.MaxHealth or 0)
+        local tag = (hum and hum.MaxHealth >= 5000) and " · BOSS" or ""
+        local label = m.Name .. " · " .. hp .. " HP" .. tag
+        if not seen[label] then
+            seen[label] = true
+            table.insert(out, label)
+        end
+    end
+    table.sort(out)
+    pcall(function() targetDrop:Refresh(out) end)
+end
+refreshTargets()
+
+farmSec:Button({
+    Title = "Refresh Target List",
+    Icon = "refresh-cw",
+    Callback = refreshTargets,
+})
+
+farmSec:Dropdown({
+    Title = "Priority",
+    Values = { "Closest", "Lowest HP", "Highest HP" },
+    Value = { "Closest" },
+    Callback = function(v)
+        S.priority = pickStr(v, "Closest")
+    end,
+})
+
+farmSec:Dropdown({
+    Title = "Attack Position",
+    Desc = "where you sit relative to the target",
+    Values = { "Behind", "Front", "Above", "Under", "Left", "Right" },
+    Value = { "Behind" },
+    Callback = function(v)
+        S.offsetMode = pickStr(v, "Behind")
+    end,
+})
+
+farmSec:Slider({
+    Title = "Offset Distance",
+    Step = 1,
+    Value = { Min = 1, Max = 20, Default = 3 },
+    Callback = function(v) S.offsetDist = v end,
+})
+
+farmSec:Slider({
+    Title = "Reach (studs)",
+    Step = 1,
+    Value = { Min = 2, Max = 60, Default = 10 },
+    Callback = function(v) S.reach = v end,
+})
+
+farmSec:Slider({
+    Title = "Attack Delay (s)",
+    Step = 0.01,
+    Value = { Min = 0.05, Max = 1, Default = 0.15 },
+    Callback = function(v) S.attackDelay = v end,
+})
+
+farmSec:Slider({
+    Title = "Swings Per Tick",
+    Desc = "M1s fired together; client rates 10/s",
+    Step = 1,
+    Value = { Min = 1, Max = 5, Default = 2 },
+    Callback = function(v) S.burst = v end,
+})
+
+farmSec:Slider({
+    Title = "Replication Wait (s)",
+    Desc = "server must see the teleport before the hit counts",
+    Step = 0.05,
+    Value = { Min = 0.1, Max = 1.5, Default = 0.45 },
+    Callback = function(v) S.tpDelay = v end,
+})
+
+farmSec:Toggle({
+    Title = "Include Players",
+    Value = false,
+    Callback = function(state) S.farmPlayers = state end,
+})
+
+local weaponSec = farmTab:Section({ Title = "Weapon & Skills", Opened = true })
+
+local weaponDrop = weaponSec:Dropdown({
+    Title = "Weapon",
+    Desc = "equips it before every swing",
+    Values = {},
+    Value = {},
+    SearchBarEnabled = true,
+    Callback = function(v)
+        local sel = pickStr(v)
+        if sel == "" then return end
+        S.weaponPick = sel
+        equipWeapon(sel)
+    end,
+})
+
+local function refreshWeapons()
+    local list = toolNames()
+    pcall(function() weaponDrop:Refresh(list) end)
+end
+refreshWeapons()
+
+weaponSec:Button({
+    Title = "Refresh Weapons",
+    Icon = "refresh-cw",
+    Callback = refreshWeapons,
+})
+
+weaponSec:Button({
+    Title = "Equip Selected Weapon",
+    Icon = "swords",
+    Callback = function()
+        if S.weaponPick ~= "" then
+            local ok = equipWeapon(S.weaponPick)
+            WindUI:Notify({
+                Title = "Weapon", Subtitle = "Equip",
+                Content = ok and S.weaponPick or "not in backpack",
+                Icon = "swords", Duration = 3,
+            })
+        end
+    end,
+})
+
+local skillDrop = weaponSec:Dropdown({
+    Title = "Skill",
+    Desc = "pulled from AbilityStorage S1-S4",
+    Values = {},
+    Value = {},
+    Callback = function(v)
+        S.skillPick = pickStr(v)
+    end,
+})
+
+local function refreshSkills()
+    local list = skillList()
+    if #list == 0 then list = { "(no skills learned)" } end
+    pcall(function() skillDrop:Refresh(list) end)
+end
+refreshSkills()
+
+weaponSec:Toggle({
+    Title = "Auto Skill",
+    Desc = "fires the selected skill alongside M1",
+    Value = false,
+    Callback = function(state) S.autoSkill = state end,
+})
+
+weaponSec:Button({
+    Title = "Use Skill Now",
+    Icon = "zap",
+    Callback = function()
+        if S.skillPick ~= "" then
+            useSkill(S.skillPick)
+            if logBox then logBox:Info("skill: " .. S.skillPick) end
+        end
+    end,
+})
+
+weaponSec:Button({
+    Title = "Refresh Skills",
+    Icon = "refresh-cw",
+    Callback = refreshSkills,
+})
+
+-- BOSSES ──────────────────────────────────────────────────────────────────────
+
+local bossTab = farmGroup:Tab({ Title = "Boss Farm", Icon = "skull" })
+local bossSec = bossTab:Section({ Title = "Bosses", Desc = "5000 HP and up", Opened = true })
+
+local bossDrop = bossSec:Dropdown({
+    Title = "Boss",
+    Values = {},
+    Value = {},
+    SearchBarEnabled = true,
+    Callback = function(v)
+        local sel = pickStr(v)
+        if sel == "" then return end
+        S.bossName = sel:match("^(.-) · ") or sel
+    end,
+})
+
+local function refreshBosses()
+    local seen, out = {}, {}
+    for _, m in ipairs(getTargets()) do
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        if hum and hum.MaxHealth >= 5000 then
+            local label = m.Name .. " · " .. math.floor(hum.MaxHealth) .. " HP"
+            if not seen[label] then
+                seen[label] = true
+                table.insert(out, label)
+            end
+        end
+    end
+    table.sort(out)
+    pcall(function() bossDrop:Refresh(out) end)
+end
+refreshBosses()
+
+bossSec:Button({
+    Title = "Refresh Boss List",
+    Icon = "refresh-cw",
+    Callback = refreshBosses,
+})
+
+local bossToggle
+bossToggle = bossSec:Toggle({
+    Title = "Auto Boss Farm",
+    Desc = "locks onto the chosen boss until it dies",
+    Value = false,
+    Callback = function(state)
+        S.autoBoss = state
+        if state then
+            startFarm(function() return S.bossName end)
+            if logBox then logBox:Success("boss farm: " .. (S.bossName ~= "" and S.bossName or "any boss")) end
+        else
+            if not S.autoFarm and not S.autoKaitun then stopFarm() end
+        end
+    end,
+})
+
+bossSec:Toggle({
+    Title = "Boss: any 5000+ HP",
+    Desc = "ignore the picker, take the closest big one",
+    Value = false,
+    Callback = function(state) S.bossAny = state end,
+})
+
+bossSec:Button({
+    Title = "Teleport to Selected Boss",
+    Icon = "navigation",
+    Callback = function()
+        if S.bossName == "" then return end
+        for _, m in ipairs(getTargets()) do
+            if string.find(string.lower(m.Name), string.lower(S.bossName), 1, true) then
+                local r = m:FindFirstChild("HumanoidRootPart")
+                if r then
+                    teleportTo(r.Position + Vector3.new(0, 5, 5))
+                    return
+                end
+            end
+        end
+    end,
+})
+
+-- AUTO ────────────────────────────────────────────────────────────────────────
+
+local autoTab = farmGroup:Tab({ Title = "Auto", Icon = "bot" })
+local kaitunSec = autoTab:Section({ Title = "Progression", Opened = true })
+
+local function setRepeatQuest(state)
+    pcall(function() Remotes.RepeatQuest:FireServer(state and true or false) end)
+end
+
+kaitunSec:Toggle({
+    Title = "Auto Kaitun",
+    Desc = "quest -> farm -> repeat -> next quest, forever",
+    Value = false,
+    Callback = function(state)
+        S.autoKaitun = state
+        if state then
+            S.autoQuest = true
+            setRepeatQuest(true)
+            startFarm()
+            task.spawn(function()
+                while S.autoKaitun do
+                    local q = questData()
+                    local done = questDone()
+                    if not q or q.name == "None" or q.name == "" or done then
+                        setRepeatQuest(true)
+                        if S.autoQuest then talkToQuestNpc() end
+                        task.wait(2)
+                    end
+                    task.wait(1)
+                end
+            end)
+            if logBox then logBox:Success("kaitun running — quest repeat on") end
+        else
+            if not S.autoFarm and not S.autoBoss then stopFarm() end
+        end
+    end,
+})
+
+kaitunSec:Toggle({
+    Title = "Auto Quest",
+    Desc = "talk to the quest NPC when the quest is done or empty",
+    Value = false,
+    Callback = function(state) S.autoQuest = state end,
+})
+
+local questNpcDrop = kaitunSec:Dropdown({
+    Title = "Quest NPC",
+    Values = {},
+    Value = {},
+    SearchBarEnabled = true,
+    Callback = function(v)
+        S.questNpc = pickStr(v)
+    end,
+})
+
+local function refreshQuestNpcs()
+    local out = {}
+    local tn = workspace:FindFirstChild("TalkNPC")
+    if tn then
+        for _, area in ipairs(tn:GetChildren()) do
+            for _, npc in ipairs(area:GetChildren()) do
+                if npc:IsA("Model") and npc:FindFirstChildWhichIsA("ProximityPrompt")
+                    and not string.find(string.lower(npc.Name), "spawn point") then
+                    table.insert(out, area.Name .. " / " .. npc.Name)
+                end
+            end
+        end
+    end
+    table.sort(out)
+    pcall(function() questNpcDrop:Refresh(out) end)
+end
+refreshQuestNpcs()
+
+kaitunSec:Button({
+    Title = "Talk To Quest NPC Now",
+    Icon = "message-circle",
+    Callback = function()
+        local ok = talkToQuestNpc()
+        WindUI:Notify({
+            Title = "Quest", Subtitle = "NPC",
+            Content = ok and "prompt fired" or "could not reach",
+            Icon = "message-circle", Duration = 3,
+        })
+    end,
+})
+
+kaitunSec:Toggle({
+    Title = "Auto Mugen Train",
+    Desc = "buys the ticket when you have 100K yen",
+    Value = false,
+    Callback = function(state)
+        S.autoMugen = state
+        if state then
+            task.spawn(function()
+                local d = lp:FindFirstChild("Data")
+                local beli = d and d:FindFirstChild("Beli")
+                while S.autoMugen do
+                    if lp:GetAttribute("PlayerInRaid") == nil and beli and beli.Value >= 100000 then
+                        goToMugen()
+                    end
+                    task.wait(4)
+                end
+            end)
+        end
+    end,
+})
+
+local extraSec = autoTab:Section({ Title = "Utilities", Opened = true })
+
+extraSec:Button({
+    Title = "Open Mugen Train Now",
+    Icon = "train-front",
+    Callback = function()
+        local ok = goToMugen()
+        WindUI:Notify({
+            Title = "Mugen Train", Subtitle = "Prompt",
+            Content = ok and "conductor prompt fired" or "conductor not found",
+            Icon = "train-front", Duration = 4,
+        })
+    end,
+})
+
+extraSec:Toggle({
+    Title = "Auto Chests",
+    Value = false,
+    Callback = function(state)
+        S.autoChest = state
+        if state then
+            task.spawn(function()
+                while S.autoChest do
+                    pcall(grabChests)
+                    task.wait(2)
+                end
+            end)
+        end
+    end,
+})
+
+extraSec:Toggle({
+    Title = "Auto Respawn",
+    Value = false,
+    Callback = function(state) S.autoRespawn = state end,
+})
+
+extraSec:Toggle({
+    Title = "Anti AFK",
+    Value = false,
+    Callback = function(state)
+        S.antiAfk = state
+        if state then
+            task.spawn(function()
+                while S.antiAfk do
+                    task.wait(45)
+                    pcall(function()
+                        VirtualUser:CaptureController()
+                        VirtualUser:ClickButton1(Vector2.new(50, 50))
+                    end)
+                end
+            end)
+        end
+    end,
+})
+
+-- SPINS ───────────────────────────────────────────────────────────────────────
+
+local spinTab = farmGroup:Tab({ Title = "Spins", Icon = "dices" })
+local spinSec = spinTab:Section({ Title = "Rolls", Opened = true })
+
+spinSec:Dropdown({
+    Title = "Spin Type",
+    Values = { "Clan Spin", "Fate Spin", "Vanity Roll" },
+    Value = { "Clan Spin" },
+    Callback = function(v)
+        S.spinMode = pickStr(v, "Clan Spin")
+    end,
+})
+
+spinSec:Button({
+    Title = "Spin Once",
+    Icon = "dices",
+    Callback = function()
+        local ok, err = doSpin(S.spinMode)
+        WindUI:Notify({
+            Title = "Spin", Subtitle = S.spinMode,
+            Content = ok and "spun" or tostring(err),
+            Icon = "dices", Duration = 3,
+        })
+    end,
+})
+
+spinSec:Slider({
+    Title = "Spin Delay (s)",
+    Step = 0.1,
+    Value = { Min = 0.5, Max = 10, Default = 2 },
+    Callback = function(v) S.spinDelay = v end,
+})
+
+spinSec:Toggle({
+    Title = "Auto Spin",
+    Desc = "rolls the chosen type until you stop it",
+    Value = false,
+    Callback = function(state)
+        S.autoSpin = state
+        if state then
+            task.spawn(function()
+                while S.autoSpin do
+                    pcall(function() doSpin(S.spinMode) end)
+                    task.wait(S.spinDelay)
+                end
+            end)
+        end
+    end,
+})
+
+spinSec:Slider({
+    Title = "Stop After N Spins",
+    Desc = "0 = never stop",
+    Step = 1,
+    Value = { Min = 0, Max = 500, Default = 0 },
+    Callback = function(v) S.spinLimit = v end,
+})
+
+-- SHOP ────────────────────────────────────────────────────────────────────────
+
+local shopTab = farmGroup:Tab({ Title = "Shop", Icon = "shopping-bag" })
+local shopSec = shopTab:Section({ Title = "Buyables", Desc = "read off the world prompts", Opened = true })
+
+local shopDrop = shopSec:Dropdown({
+    Title = "Item",
+    Desc = "name · price",
+    Values = {},
+    Value = {},
+    SearchBarEnabled = true,
+    Callback = function(v)
+        S.shopPick = pickStr(v)
+    end,
+})
+
+local function allBuyPrompts()
+    local out = {}
+    local tn = workspace:FindFirstChild("TalkNPC")
+    if tn then
+        for _, area in ipairs(tn:GetChildren()) do
+            for _, npc in ipairs(area:GetChildren()) do
+                for _, p in ipairs(npc:GetChildren()) do
+                    if p:IsA("ProximityPrompt") and string.find(string.lower(p.ActionText), "buy", 1, true) then
+                        table.insert(out, {
+                            label = p.ActionText .. " · " .. npc.Name .. " (" .. area.Name .. ")",
+                            prompt = p,
+                            npc = npc,
+                        })
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function refreshShop()
+    local list = {}
+    for _, row in ipairs(allBuyPrompts()) do table.insert(list, row.label) end
+    table.sort(list)
+    pcall(function() shopDrop:Refresh(list) end)
+end
+refreshShop()
+
+shopSec:Button({
+    Title = "Refresh Shop",
+    Icon = "refresh-cw",
+    Callback = refreshShop,
+})
+
+shopSec:Button({
+    Title = "Buy Selected",
+    Desc = "teleports to the vendor and fires the prompt",
+    Icon = "shopping-bag",
+    Callback = function()
+        if not S.shopPick or S.shopPick == "" then return end
+        for _, row in ipairs(allBuyPrompts()) do
+            if row.label == S.shopPick then
+                local part = row.npc:FindFirstChild("HumanoidRootPart")
+                    or row.npc:FindFirstChildWhichIsA("BasePart")
+                if part then
+                    teleportTo(part.Position + Vector3.new(0, 4, 4))
+                    task.wait(0.7)
+                    firePrompt(row.prompt)
+                    WindUI:Notify({
+                        Title = "Shop", Subtitle = "Buy",
+                        Content = row.prompt.ActionText,
+                        Icon = "shopping-bag", Duration = 4,
+                    })
+                end
+                return
+            end
+        end
+    end,
+})
+
+local npcShopSec = shopTab:Section({ Title = "Vendors", Opened = true })
+
+local function vendorButtons()
+    local tn = workspace:FindFirstChild("TalkNPC")
+    if not tn then return end
+    local seen = {}
+    for _, area in ipairs(tn:GetChildren()) do
+        for _, npc in ipairs(area:GetChildren()) do
+            local p = npc:FindFirstChildWhichIsA("ProximityPrompt")
+            if p and not string.find(string.lower(npc.Name), "spawn point") and not seen[npc] then
+                seen[npc] = true
+                local label = area.Name .. " / " .. npc.Name
+                npcShopSec:Button({
+                    Title = label,
+                    Desc = p.ActionText,
+                    Icon = "user",
+                    Callback = function()
+                        local part = npc:FindFirstChild("HumanoidRootPart")
+                            or npc:FindFirstChildWhichIsA("BasePart")
+                        if part then
+                            teleportTo(part.Position + Vector3.new(0, 4, 4))
+                            task.wait(0.7)
+                            firePrompt(p)
+                        end
+                    end,
+                })
+            end
+        end
+    end
+end
+vendorButtons()
+
+-- CODES ───────────────────────────────────────────────────────────────────────
+
+local codeTab = farmGroup:Tab({ Title = "Codes", Icon = "ticket" })
+local codeSec = codeTab:Section({ Title = "Redeem", Opened = true })
+
+local CODES = {
+    "4000CCU", "500KLIKES!", "HAPPYEASTER!", "LETSGO", "2000CCU",
+    "THUNDERISPEAK", "VANITY!", "FATESPINS", "SWORDSMITHRAID", "2026Hype",
+    "XMASHYPE", "SnakeSnake", "SerpentTime", "Sorry4Delay", "SoundRework",
+    "DUNGEONREWORK", "ANNIVERSARYRESETBREATHING", "BLOODV2UPDGORARRRT",
+    "50CCU", "1000CCU", "500CCU", "100CCU", "RELEASE", "WEAKLEGACY",
+    "WEAKLEGACY2", "DEMONSLAYER", "FATE", "BREATHING", "CLANSPINS", "SPINS",
+}
+
+local codeInput = ""
+
+codeSec:Button({
+    Title = "Redeem All Codes",
+    Desc = #CODES .. " codes, 1.1s apart",
+    Icon = "ticket-check",
+    Confirm = true,
+    ConfirmTitle = "Redeem all?",
+    Callback = function()
+        task.spawn(function()
+            for i, code in ipairs(CODES) do
+                pcall(function() Remotes.CodeSystem:FireServer("RedeemCode", code) end)
+                if logBox then logBox:Info("code " .. i .. "/" .. #CODES .. ": " .. code) end
+                task.wait(1.1)
+            end
+            if logBox then logBox:Success("all codes fired") end
+        end)
+    end,
+})
+
+codeSec:Input({
+    Title = "Single Code",
+    Placeholder = "type a code",
+    ClearButton = true,
+    Callback = function(text) codeInput = text end,
+})
+
+codeSec:Button({
+    Title = "Redeem Entered Code",
+    Icon = "send",
+    Callback = function()
+        if codeInput ~= "" then
+            pcall(function() Remotes.CodeSystem:FireServer("RedeemCode", codeInput) end)
+            if logBox then logBox:Success("redeemed: " .. codeInput) end
+        end
+    end,
+})
+
+-- PLAYER ──────────────────────────────────────────────────────────────────────
+
+local playerGroup = Window:Section({ Title = "Player", Opened = true })
+local moveTab = playerGroup:Tab({ Title = "Movement", Icon = "move" })
+local moveSec = moveTab:Section({ Title = "Speed", Opened = true })
+
+moveSec:Slider({
+    Title = "WalkSpeed",
+    Step = 1,
+    Value = { Min = 16, Max = 400, Default = 16 },
+    Callback = function(v)
+        S.walkSpeed = v
+        local hum = getHum()
+        if hum then hum.WalkSpeed = v end
+    end,
+})
+
+moveSec:Slider({
+    Title = "JumpPower",
+    Step = 1,
+    Value = { Min = 50, Max = 500, Default = 50 },
+    Callback = function(v)
+        S.jumpPower = v
+        local hum = getHum()
+        if hum then
+            hum.UseJumpPower = true
+            hum.JumpPower = v
+        end
+    end,
+})
+
+moveSec:Toggle({
+    Title = "Fly",
+    Desc = "WASD, Space up, Ctrl down",
+    Value = false,
+    Callback = function(state)
+        S.fly = state
+        if state then startFly() else stopFly() end
+    end,
+})
+
+moveSec:Slider({
+    Title = "Fly Speed",
+    Step = 1,
+    Value = { Min = 10, Max = 300, Default = 55 },
+    Callback = function(v) S.flySpeed = v end,
+})
+
+moveSec:Toggle({
+    Title = "Noclip",
+    Value = false,
+    Callback = function(state)
+        S.noclip = state
+        if state then
+            task.spawn(function()
+                while S.noclip do
+                    local ch = getChar()
+                    if ch then
+                        for _, p in ipairs(ch:GetDescendants()) do
+                            if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+                        end
+                    end
+                    task.wait(0.2)
+                end
+            end)
+        end
+    end,
+})
+
+local jumpConn
+moveSec:Toggle({
+    Title = "Infinite Jump",
+    Value = false,
+    Callback = function(state)
+        S.infJump = state
+        if state and not jumpConn then
+            jumpConn = UIS.JumpRequest:Connect(function()
+                if S.infJump then
+                    local hum = getHum()
+                    if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+                end
+            end)
+        elseif not state and jumpConn then
+            jumpConn:Disconnect()
+            jumpConn = nil
+        end
+    end,
+})
+
+moveSec:Button({
+    Title = "Reset Character",
+    Icon = "rotate-ccw",
+    Confirm = true,
+    ConfirmTitle = "Tap again",
+    Callback = function()
+        local hum = getHum()
+        if hum then hum.Health = 0 end
+    end,
+})
+
+local visTab = playerGroup:Tab({ Title = "Visuals", Icon = "eye" })
+local espSec = visTab:Section({ Title = "ESP", Opened = true })
+
+espSec:Toggle({
+    Title = "ESP NPCs",
+    Value = false,
+    Callback = function(state)
+        S.espNPC = state
+        if not state then purgeESP() end
+    end,
+})
+
+espSec:Toggle({
+    Title = "ESP Players",
+    Value = false,
+    Callback = function(state)
+        S.espPlayers = state
+        if not state then purgeESP() end
+    end,
+})
+
+espSec:Colorpicker({
+    Title = "ESP Color",
+    Default = Color3.fromHex("#0A84FF"),
+    Transparency = 0.55,
+    Callback = function(color) S.espColor = color end,
+})
+
+local lightSec = visTab:Section({ Title = "World", Opened = true })
+
+lightSec:Toggle({
+    Title = "Fullbright",
+    Value = false,
+    Callback = function(state)
+        S.fullbright = state
+        applyLighting()
+    end,
+})
+
+lightSec:Toggle({
+    Title = "No Fog",
+    Value = false,
+    Callback = function(state)
+        S.noFog = state
+        applyLighting()
+    end,
+})
+
+-- TELEPORTS ───────────────────────────────────────────────────────────────────
+
+local tpTab = playerGroup:Tab({ Title = "Teleports", Icon = "map-pin" })
+local zoneSec = tpTab:Section({ Title = "Zones", Opened = true })
+
+local function zoneButtons()
+    local loc = workspace:FindFirstChild("Location")
+    if loc then
+        for _, v in ipairs(loc:GetChildren()) do
+            if v:IsA("BasePart") then
+                local pos = v.Position
+                zoneSec:Button({
+                    Title = v.Name,
+                    Icon = "map-pin",
+                    Callback = function()
+                        teleportTo(pos + Vector3.new(0, 5, 0))
+                        WindUI:Notify({
+                            Title = "Teleport", Subtitle = "Zone",
+                            Content = v.Name, Icon = "map-pin", Duration = 2,
+                        })
+                    end,
+                })
+            end
+        end
+    end
+end
+zoneButtons()
+
+local npcSec = tpTab:Section({ Title = "NPCs", Opened = true })
+
+local npcDrop = npcSec:Dropdown({
+    Title = "Pick an NPC",
+    Values = {},
+    Value = {},
+    SearchBarEnabled = true,
+    Callback = function(v)
+        S.npcPick = pickStr(v)
+    end,
+})
+
+local npcList = {}
+
+local function refreshNPCList()
+    npcList = {}
+    local tn = workspace:FindFirstChild("TalkNPC")
+    if tn then
+        for _, area in ipairs(tn:GetChildren()) do
+            for _, npc in ipairs(area:GetChildren()) do
+                if npc:IsA("Model") and npc:FindFirstChildWhichIsA("BasePart") then
+                    table.insert(npcList, { label = area.Name .. " / " .. npc.Name, npc = npc })
+                end
+            end
+        end
+    end
+    table.sort(npcList, function(a, b) return a.label < b.label end)
+    local labels = {}
+    for _, row in ipairs(npcList) do table.insert(labels, row.label) end
+    pcall(function() npcDrop:Refresh(labels) end)
+end
+refreshNPCList()
+
+npcSec:Button({
+    Title = "Teleport to Selected NPC",
+    Icon = "navigation",
+    Callback = function()
+        local pick = S.npcPick or ""
+        for _, row in ipairs(npcList) do
+            if row.label == pick then
+                local part = row.npc:FindFirstChild("HumanoidRootPart")
+                    or row.npc:FindFirstChildWhichIsA("BasePart")
+                if part then
+                    teleportTo(part.Position + Vector3.new(0, 5, 4))
+                    task.wait(0.4)
+                    firePrompt(row.npc:FindFirstChildWhichIsA("ProximityPrompt"))
+                end
+                return
+            end
+        end
+    end,
+})
+
+npcSec:Button({
+    Title = "Refresh NPC List",
+    Icon = "refresh-cw",
+    Callback = refreshNPCList,
+})
+
+-- STATS ───────────────────────────────────────────────────────────────────────
+
+local statTab = farmGroup:Tab({ Title = "Stats", Icon = "activity" })
+local statSec = statTab:Section({ Title = "Session", Opened = true })
+
+local stats = statSec:StatCard({
+    Title = "Character",
+    Columns = 2,
+    Items = {
+        { Title = "Level", Value = "-", Color = "#0A84FF" },
+        { Title = "EXP", Value = "-", Color = "#30D158" },
+        { Title = "Yen", Value = "-", Color = "#FFD60A" },
+        { Title = "Spins", Value = "-", Color = "#BF5AF2" },
+        { Title = "Kills", Value = "0", Color = "#FF9F0A" },
+        { Title = "Target", Value = "-", Color = "#64D2FF" },
+    },
+})
+
+local questBar = statSec:ProgressBar({
+    Title = "Quest Progress",
+    Value = { Min = 0, Max = 100, Default = 0 },
+})
+
+logBox = statSec:Console({ Title = "Logs", Height = 130, ShowControls = true })
+logBox:Info("hub ready — HAPPY BIRTHDAY DUSTINE")
+
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        local d = lp:FindFirstChild("Data")
+        local lvl = d and d:FindFirstChild("Levels")
+        local exp = d and d:FindFirstChild("Exp")
+        local need = d and d:FindFirstChild("ExpNeed")
+        local beli = d and d:FindFirstChild("Beli")
+        local cs = d and d:FindFirstChild("ClanSpins")
+        local fs = d and d:FindFirstChild("FateSpins")
+        pcall(function()
+            stats:SetItem("Level", lvl and tostring(lvl.Value) or "-", "#0A84FF")
+            stats:SetItem("EXP", (exp and need) and (exp.Value .. "/" .. need.Value) or "-", "#30D158")
+            stats:SetItem("Yen", beli and tostring(beli.Value) or "-", "#FFD60A")
+            stats:SetItem("Spins", (cs and cs.Value or 0) .. "/" .. (fs and fs.Value or 0), "#BF5AF2")
+            stats:SetItem("Kills", tostring(S.kills), "#FF9F0A")
+            stats:SetItem("Target", lastTarget and lastTarget.Name:sub(1, 16) or "none", "#64D2FF")
+        end)
+        local q = questData()
+        if q and q.max > 0 then
+            pcall(function() questBar:Set(math.clamp((q.kills / q.max) * 100, 0, 100)) end)
+        end
+        if S.autoSpin and S.spinLimit and S.spinLimit > 0 and S.spinsDone >= S.spinLimit then
+            S.autoSpin = false
+            if logBox then logBox:Success("spin limit reached: " .. S.spinLimit) end
+        end
+    end
+end)
+
+-- ── keep-alive ───────────────────────────────────────────────────────────────
+
+lp.CharacterAdded:Connect(function(ch)
+    task.wait(0.6)
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if hum then
+        hum.WalkSpeed = S.walkSpeed
+        hum.UseJumpPower = true
+        hum.JumpPower = S.jumpPower
+    end
+    if S.fly then startFly() end
+    lastTarget = nil
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        pcall(updateESP)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        local hum = getHum()
+        if hum and hum.Health <= 0 and S.autoRespawn then
+            task.wait(1.5)
+            pcall(function() Remotes.Reset:FireServer() end)
+            task.wait(1)
+        end
+        if (S.autoFarm or S.autoBoss or S.autoKaitun) and not farmRunning then
+            startFarm(function() return S.autoBoss and S.bossName or nil end)
+        end
+    end
+end)
+
+logBox:Success("ready — RightShift or the WL2 button, F to farm")
+getgenv().WL2HubFarm = { start = startFarm, stop = stopFarm, tick = farmTick, pick = pickTarget }
